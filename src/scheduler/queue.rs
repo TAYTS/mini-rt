@@ -44,6 +44,59 @@ pub(crate) struct Steal<T> {
     queue: Arc<Mutex<VecDeque<T>>>,
 }
 
+impl<T> Steal<T> {
+    /// Checks if the queue is empty.
+    pub(crate) fn is_empty(&self) -> bool {
+        let queue = self
+            .queue
+            .lock()
+            .expect("failed to acquire local queue lock during steal");
+        queue.is_empty()
+    }
+
+    /// Steals half of the tasks from this queue in FIFO order into `dst`, returning the first stolen task.
+    pub(crate) fn steal_into(&self, dst: &Local<T>) -> Option<T> {
+        // Prevents steal from own queue
+        if Arc::ptr_eq(&self.queue, &dst.queue) {
+            return None;
+        }
+
+        {
+            let dst_queue = dst
+                .queue
+                .lock()
+                .expect("failed to acquire target local queue during steal");
+
+            // Ensure dst has enough capacity to steal task
+            if dst_queue.len() > LOCAL_QUEUE_CAPACITY / 2 {
+                return None;
+            }
+        }
+
+        let (first, rest) = {
+            let mut queue = self
+                .queue
+                .lock()
+                .expect("failed to acquire local queue lock during steal");
+            let steal_size = (queue.len() / 2).max(1);
+            let first = queue.pop_front()?;
+            let rest = queue.drain(..steal_size - 1).collect::<Vec<_>>();
+            (first, rest)
+        };
+
+        if !rest.is_empty() {
+            let mut dst_queue = dst
+                .queue
+                .lock()
+                .expect("failed to acquire target local queue during steal");
+            for item in rest {
+                dst_queue.push_back(item);
+            }
+        }
+        Some(first)
+    }
+}
+
 impl<T> Clone for Steal<T> {
     fn clone(&self) -> Self {
         Self {
@@ -114,7 +167,9 @@ impl<T> Inject<T> {
 
 #[cfg(test)]
 mod queue_test {
-    use std::thread;
+    use std::{sync::Barrier, thread};
+
+    use ntest::timeout;
 
     use super::*;
 
@@ -268,5 +323,132 @@ mod queue_test {
             assert_eq!(local_data, data);
             assert_eq!(None, local_queue.pop());
         }
+    }
+
+    #[test]
+    fn steal_queue_is_empty() {
+        let (local_queue, steal_queue) = worker_queue::<i32>();
+        let inject_queue = Inject::new();
+
+        assert!(steal_queue.is_empty());
+
+        local_queue.push_back_or_overflow(1, &inject_queue);
+
+        assert!(!steal_queue.is_empty());
+        assert_eq!(Some(1), local_queue.pop());
+        assert!(steal_queue.is_empty());
+    }
+
+    #[test]
+    fn steal_queue_steal_skip_own_queue() {
+        let (local_queue, steal_queue) = worker_queue::<i32>();
+        let inject_queue = Inject::new();
+
+        local_queue.push_back_or_overflow(1, &inject_queue);
+
+        assert_eq!(None, steal_queue.steal_into(&local_queue));
+        assert_eq!(Some(1), local_queue.pop());
+    }
+
+    #[test]
+    fn steal_queue_steal_skip_insufficient_capacity() {
+        let (local_queue_1, steal_queue_1) = worker_queue::<i32>();
+        let (local_queue_2, steal_queue_2) = worker_queue::<i32>();
+        let inject_queue = Inject::new();
+
+        for i in 0..=LOCAL_QUEUE_CAPACITY / 2 + 1 {
+            local_queue_1.push_back_or_overflow(i as i32, &inject_queue);
+        }
+        assert!(!steal_queue_1.is_empty());
+        local_queue_2.push_back_or_overflow(1, &inject_queue);
+        assert!(!steal_queue_2.is_empty());
+
+        assert_eq!(None, steal_queue_2.steal_into(&local_queue_1));
+        assert_eq!(Some(1), local_queue_2.pop());
+    }
+
+    #[test]
+    fn steal_queue_steal_other_queue_tasks() {
+        let (local_queue_1, steal_queue_1) = worker_queue::<i32>();
+        let (local_queue_2, steal_queue_2) = worker_queue::<i32>();
+        let inject_queue = Inject::new();
+
+        for i in 0..5 {
+            local_queue_1.push_back_or_overflow(i, &inject_queue);
+        }
+        for i in 5..10 {
+            local_queue_2.push_back_or_overflow(i, &inject_queue);
+        }
+        assert!(!steal_queue_1.is_empty());
+        assert!(!steal_queue_2.is_empty());
+
+        let first_item = steal_queue_1.steal_into(&local_queue_2);
+
+        assert_eq!(Some(0), first_item);
+
+        for i in (2..5).rev() {
+            assert_eq!(Some(i), local_queue_1.pop());
+        }
+        assert_eq!(None, local_queue_1.pop());
+        assert!(steal_queue_1.is_empty());
+
+        assert_eq!(Some(1), local_queue_2.pop());
+        for i in (5..10).rev() {
+            assert_eq!(Some(i), local_queue_2.pop());
+        }
+        assert_eq!(None, local_queue_2.pop());
+        assert!(steal_queue_2.is_empty());
+    }
+
+    #[test]
+    fn steal_queue_steal_into_empty_local() {
+        let (local_queue_1, steal_queue_1) = worker_queue::<i32>();
+        let (local_queue_2, steal_queue_2) = worker_queue::<i32>();
+        let inject_queue = Inject::new();
+
+        local_queue_1.push_back_or_overflow(0, &inject_queue);
+        assert!(!steal_queue_1.is_empty());
+
+        assert_eq!(Some(0), steal_queue_1.steal_into(&local_queue_2));
+        assert!(steal_queue_1.is_empty());
+        assert_eq!(None, steal_queue_1.steal_into(&local_queue_2));
+        assert!(steal_queue_2.is_empty());
+    }
+
+    #[test]
+    #[timeout(1000)]
+    fn steal_queue_steal_concurrently() {
+        let (local_queue_1, steal_queue_1) = worker_queue::<i32>();
+        let (local_queue_2, steal_queue_2) = worker_queue::<i32>();
+        let inject_queue = Inject::new();
+
+        for i in 0..100 {
+            local_queue_1.push_back_or_overflow(i, &inject_queue);
+        }
+        for i in 100..200 {
+            local_queue_2.push_back_or_overflow(i, &inject_queue);
+        }
+
+        let barrier = Arc::new(Barrier::new(2));
+        let barrier_clone = barrier.clone();
+
+        let handler =
+            |barrier: Arc<Barrier>, steal_other: Steal<i32>, local_own: Local<i32>| -> Vec<i32> {
+                let mut local_buffer: Vec<i32> = Vec::new();
+                barrier.wait();
+                while let Some(task) = steal_other.steal_into(&local_own).or_else(|| local_own.pop()) {
+                    local_buffer.push(task);
+                }
+                local_buffer
+            };
+
+        let handle1 = thread::spawn(move || handler(barrier_clone, steal_queue_2, local_queue_1));
+        let handle2 = thread::spawn(move || handler(barrier, steal_queue_1, local_queue_2));
+
+        let mut output = handle1.join().unwrap();
+        output.extend(handle2.join().unwrap());
+        output.sort_unstable();
+
+        assert_eq!(Vec::from_iter(0..200), output);
     }
 }
